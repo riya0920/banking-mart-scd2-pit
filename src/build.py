@@ -27,6 +27,7 @@ DB = Path(__file__).resolve().parents[1] / "warehouse.db"
 START = date(2026, 1, 1)
 DAYS = 90
 N_ACCOUNTS = 60
+N_PEOPLE = 400   # customer population is independent of the account count
 
 
 # --------------------------------------------------------------- generation
@@ -54,6 +55,8 @@ def generate(con: sqlite3.Connection, seed: int = 5) -> None:
             amount_minor INTEGER NOT NULL
         );
     """)
+
+    _generate_customers(con, rng)
 
     types = ["checking", "savings", "money_market"]
     statuses = ["active", "dormant", "frozen", "closed"]
@@ -103,6 +106,79 @@ def generate(con: sqlite3.Connection, seed: int = 5) -> None:
                      (posted + timedelta(days=backdate)).isoformat(),
                      rng.randint(-250_000, 400_000)))
     con.commit()
+
+
+FIRST = ["ana", "ben", "cara", "dev", "elena", "farid", "gita", "hugo", "ines",
+         "jonas", "kira", "liam", "maya", "nico", "omar", "priya", "quinn",
+         "rosa", "sami", "tara"]
+LAST = ["rossi", "okafor", "nakamura", "silva", "haddad", "novak", "iyer",
+        "berger", "costa", "dubois", "eriksen", "fontaine", "green", "hansen",
+        "ibarra", "jensen", "kowalski", "lindqvist"]
+
+
+def _generate_customers(con: sqlite3.Connection, rng: random.Random) -> None:
+    """Customer records with genuine duplicates, plus ground truth.
+
+    Finance cannot MAX(updated_at) its way through identity. The same person
+    arrives twice because they opened an account in a branch in 2019 and online
+    in 2024, and the two records disagree about their surname spelling, their
+    email, and whether the middle initial is there. Merging them wrong means
+    sending one person's balance to another; not merging them means the
+    single-customer view undercounts exposure. Both are reportable problems.
+
+    `true_person_id` is generator-only ground truth. No model may reference it --
+    it exists so the dedup can be SCORED instead of admired.
+    """
+    con.executescript("""
+        DROP TABLE IF EXISTS src_customer;
+        CREATE TABLE src_customer (
+            customer_id    TEXT PRIMARY KEY,
+            true_person_id TEXT NOT NULL,   -- ground truth, never used by a model
+            full_name      TEXT NOT NULL,
+            email          TEXT,
+            date_of_birth  TEXT,
+            national_id    TEXT,
+            source_system  TEXT NOT NULL,
+            record_created TEXT NOT NULL,
+            is_verified    INTEGER NOT NULL
+        );
+    """)
+    cid = 0
+    for person in range(N_PEOPLE):
+        pid = "PERSON{:03d}".format(person)
+        first, last = rng.choice(FIRST), rng.choice(LAST)
+        dob = "19{:02d}-{:02d}-{:02d}".format(rng.randint(55, 99), rng.randint(1, 12),
+                                              rng.randint(1, 28))
+        nid = "N{:07d}".format(rng.randint(0, 9_999_999))
+        n_records = 1 if rng.random() < 0.62 else (2 if rng.random() < 0.85 else 3)
+
+        for k in range(n_records):
+            cid += 1
+            name = "{} {}".format(first, last)
+            email = "{}.{}@example.com".format(first, last)
+            this_nid, this_dob = nid, dob
+            if k > 0:
+                # The duplicate is not identical -- that is the whole difficulty.
+                if rng.random() < 0.5:
+                    name = "{} {}".format(first.capitalize(), last.capitalize())
+                if rng.random() < 0.4:
+                    email = "{}{}@example.com".format(first[0], last)
+                # Identity data is sparse in reality: digital onboarding often
+                # captures neither a national id nor a date of birth. These rates
+                # are set high on purpose so that genuinely un-resolvable
+                # duplicates EXIST -- a generator where every duplicate carries a
+                # corroborating identifier makes the matcher look perfect and
+                # proves nothing.
+                if rng.random() < 0.45:
+                    this_dob = None
+                if rng.random() < 0.40:
+                    this_nid = None
+            con.execute(
+                "INSERT INTO src_customer VALUES (?,?,?,?,?,?,?,?,?)",
+                ("CUST{:03d}".format(cid), pid, name, email, this_dob, this_nid,
+                 rng.choice(["branch", "online", "acquisition"]),
+                 (START + timedelta(days=rng.randint(0, DAYS))).isoformat(),
+                 int(rng.random() < 0.8)))
 
 
 # ------------------------------------------------------------------- models

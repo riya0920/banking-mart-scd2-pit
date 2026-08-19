@@ -22,3 +22,10 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# dbt
+target/
+dbt_packages/
+logs/
+*.duckdb
+.user.yml

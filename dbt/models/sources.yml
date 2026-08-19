@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: banking_raw
+    description: >
+      Raw feeds landed by ingestion. Deliberately messy: accounts change type,
+      status and owner over time; some changes arrive late (loaded_at >
+      changed_on); transactions include backdated corrections (recorded_on >
+      posted_on); customers appear more than once with disagreeing attributes.
+    schema: main
+    tables:
+      - name: src_account_change
+        description: "grain: one row per (account_id, changed_on, seq) change event"
+      - name: src_transaction
+        description: "grain: one row per transaction"
+      - name: src_customer
+        description: >
+          grain: one row per customer RECORD, not per person. Contains
+          true_person_id as generator ground truth -- no model may reference it.

@@ -1,0 +1,77 @@
+version: 2
+
+models:
+  - name: stg_account_changes
+    description: "**grain: one row per (account_id, changed_on, seq).** Raw change events, with arrived_late derived from loaded_at vs changed_on."
+    columns:
+      - name: account_id
+        tests: [not_null]
+      - name: changed_on
+        tests: [not_null]
+      - name: arrived_late
+        description: "1 where the change reached us after its effective date."
+        tests:
+          - accepted_values: {values: [0, 1]}
+
+  - name: stg_transaction
+    description: "**grain: one row per transaction.** posted_on is the effective date; recorded_on is when we learned of it."
+    columns:
+      - name: txn_id
+        tests: [not_null, unique]
+      - name: amount_minor
+        description: "Integer minor units. No floats anywhere in this mart."
+        tests: [not_null]
+
+  - name: dim_account_scd2
+    description: >
+      **grain: one row per (account_id, version)** -- a validity window over
+      account attributes. Zero-length windows are legal and expected where two
+      changes land on the same day; see tests/assert_zero_length_rows_have_successor.sql.
+    columns:
+      - name: account_id
+        tests: [not_null]
+      - name: version
+        tests: [not_null]
+      - name: valid_from
+        tests: [not_null]
+      - name: valid_to
+        tests: [not_null]
+      - name: is_current
+        tests:
+          - accepted_values: {values: [true, false]}
+
+  - name: fct_transaction
+    description: "**grain: one row per transaction.**"
+    columns:
+      - name: txn_id
+        tests: [not_null, unique]
+      - name: account_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account_scd2')
+              field: account_id
+
+  - name: fct_daily_balance
+    description: >
+      **grain: one row per (account_id, calendar day WITH activity).** Sparse by
+      construction -- days without movement produce no row. A true daily snapshot
+      requires a date spine, which is listed as not built rather than faked.
+    columns:
+      - name: account_id
+        tests: [not_null]
+      - name: balance_date
+        tests: [not_null]
+      - name: closing_balance_minor
+        tests: [not_null]
+
+  - name: dim_customer_360
+    description: >
+      **grain: one row per RESOLVED person.** Survivorship rules are documented
+      in the model header: identity fields survive from the OLDEST record,
+      contact fields from the most recent, name from the most recent verified.
+    columns:
+      - name: person_key
+        tests: [not_null, unique]
+      - name: surviving_customer_id
+        tests: [not_null, unique]

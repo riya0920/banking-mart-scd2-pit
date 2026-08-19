@@ -1,26 +1,26 @@
 # DATA-2 — Banking Data Mart: SCD2 + Point-in-Time Correctness
 
-**Status: ~20% slice.** The SCD2 dimension, the PIT correctness harness, and the
-banking data controls are built and proven. **dbt itself is not used** — see the
-honesty note below.
+**Status: ~55%.** Now a **real dbt project** (dbt-core 1.12 on DuckDB): 6 models,
+36 passing tests, plus a customer-360 resolution scored against ground truth.
 
 ```bash
-python run_mart.py
+python load_sources.py                     # generate + land sources in DuckDB
+cd dbt && DBT_PROFILES_DIR=. dbt build     # 6 models, 36 tests
+cd .. && python score_dedup.py             # entity resolution vs ground truth
+python run_mart.py                         # original SQLite PIT harness
 ```
 
-## The dbt question, answered directly
+## The dbt project
 
-dbt is not installed in this environment, so this is SQL executed by Python, not
-a dbt project. The models are written to transfer — layered staging → dimension →
-facts, grain documented on every model, tests expressed as *"returns rows =
-failure"*, which is dbt's exact test contract. What is **not** here:
-`dbt_project.yml`, `schema.yml` with the grain statements machine-readable, the
-docs site and lineage graph, incremental materialisation strategies, and
-`dbt test` in CI.
+`dbt/` is a real dbt-core 1.12 project on DuckDB — `dbt build` runs 6 models and
+36 tests. Layered staging → intermediate → marts, **grain stated in the
+description of every model**, generic tests in `schema.yml`, and six singular
+tests carrying the banking controls.
 
-A folder that mimics dbt's directory layout without dbt running is a jaffle-shop
-clone with renamed models, which is the failure mode this spec calls out by name.
-Better to say plainly which half is built.
+An earlier version of this repo hand-rolled the same SQL in Python because dbt
+was not installed. That version is still here (`src/build.py`, `run_mart.py`) as
+the SQLite PIT harness — its ground-truth check is engine-independent and worth
+keeping.
 
 ## What is built
 
@@ -74,19 +74,53 @@ overlap.
 | history rewritten (change moved a day) | `scd2_no_gaps_between_versions` | ✓ |
 | balance restated by $12.40 | `balance_continuity` | ✓ |
 
-## What is NOT built (the other 80%)
+## Customer 360: entity resolution, scored
 
-1. **dbt** — project file, schema.yml, docs site, lineage graph, CI. See above.
-2. **Customer 360 / dedup mart.** The generator creates shared `owner_id`s but
-   there is no merge/survivorship logic and no survivorship-rules doc. This is
-   one of the spec's differentiators and it is absent.
-3. **Late-arriving changes** are generated (`loaded_at` > `changed_on`, 10% of
-   rows) but the dimension ignores `loaded_at` entirely. There is no bitemporal
-   handling and no documented decision on restate-vs-adjust-forward.
-4. **Backdated transaction corrections** are likewise generated (`recorded_on` >
-   `posted_on`, 8%) and not handled — `fct_daily_balance` uses `posted_on`, so a
-   correction silently restates a closed period.
-5. **Incremental models** and the full-refresh vs incremental timing measurement.
+566 source records, 400 real people. The matching and survivorship rules are
+stated in the model headers so a data steward can argue with them, rather than
+being reverse-engineered from SQL.
+
+Both error directions are reported, because they are not equally bad:
+
+| | |
+|---|---|
+| pairwise precision | **1.0000** |
+| pairwise recall | 0.5500 |
+| over-merged clusters | **0** (enforced by a dbt test) |
+| under-merged people | 66 |
+
+**Over-merging attributes one person's accounts to another. Under-merging only
+undercounts one customer's exposure.** The matcher is deliberately tuned to fail
+in the second direction, and recall 0.55 is the price — published, not hidden
+inside an F1.
+
+Two bugs this found, both worth more than the passing tests:
+
+1. **The over-merge test was vacuous.** It inspected only surviving records, and
+   there is exactly one survivor per cluster, so "distinct people per cluster"
+   was always 1 and it passed regardless. Cluster *membership* had to become a
+   first-class model (`int_customer_resolution`) before the control had teeth —
+   at which point it immediately caught 5 real over-merges.
+2. **`national_id` is not infallible.** Treating a shared issued identifier as
+   decisive merged two pairs of different people. In production the cause is a
+   mis-keyed digit or an acquired book with its own numbering, not a birthday
+   paradox, and the consequence is the same. A national_id match now requires
+   corroboration from name or date of birth, and records sharing an id while
+   agreeing on nothing else go to `dim_customer_review_queue` for a steward
+   instead of being silently merged.
+
+## What is NOT built
+
+1. **Late-arriving changes** are generated (`loaded_at` > `changed_on`, 10% of
+   rows) and carried through staging, but the SCD2 dimension ignores `loaded_at`.
+   No bitemporal modelling, no documented restate-vs-adjust-forward decision.
+2. **Backdated transaction corrections** are generated (`recorded_on` >
+   `posted_on`, 8%) and not handled — `fct_daily_balance` groups on `posted_on`,
+   so a correction silently restates a closed month.
+3. **Incremental models** and the full-refresh vs incremental timing measurement.
+4. **dbt docs site** — `dbt docs generate` is not wired, so the lineage graph is
+   not published as an artifact.
+5. **CI.** `dbt build` is run by hand; nothing runs it on a commit.
 6. **Reconciliation to source control totals** as a test.
 7. Daily balance snapshots for accounts with *no* activity on a day (the fact is
    sparse; a true daily snapshot needs a date spine).

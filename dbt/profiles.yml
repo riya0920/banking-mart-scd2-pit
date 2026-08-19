@@ -1,0 +1,10 @@
+# Local-only profile. A real deployment keeps credentials out of the repo and
+# points target at an environment variable; DuckDB needs neither, which is part
+# of why it is the right engine for a portfolio project.
+banking_mart:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../warehouse.duckdb
+      threads: 4

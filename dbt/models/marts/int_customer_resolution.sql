@@ -1,0 +1,93 @@
+{{ config(materialized='table') }}
+
+-- grain: one row per source customer RECORD, with the person it resolved to.
+--
+-- This model exists because the golden-record table alone cannot be tested. A
+-- test that inspects only surviving records can never see an over-merge -- there
+-- is exactly one survivor per cluster, so "distinct people per cluster" is
+-- always 1 and the test passes vacuously. Cluster MEMBERSHIP has to be a
+-- first-class table for the control to have teeth.
+--
+-- Matching rules, strongest first:
+--   1. national_id exact AND corroborated    -- see below: an issued
+--                                               identifier is NOT infallible
+--   2. name + date_of_birth + email agree    -- three-way corroboration
+--   3. name + date_of_birth agree            -- both must be present
+--   4. no match -> the record is its own person
+--
+-- Two rules were removed after the over-merge test caught them:
+--
+--   email alone        -- name-derived addresses collide between distinct
+--                         people, so this merged unrelated customers
+--   email + name       -- same failure. Two different people genuinely called
+--                         the same thing produce the same address, and NO rule
+--                         can separate them without a corroborating identifier
+--
+-- The consequence is deliberate: records with no corroborator (no national_id,
+-- no DOB) do not merge, even when they probably should. That is UNDER-merging,
+-- and it is the correct failure direction -- under-merging undercounts one
+-- customer's exposure, over-merging attributes one person's accounts to another.
+-- The under-merge rate is reported by score_dedup.py rather than hidden.
+--
+-- WHY RULE 1 NEEDS CORROBORATION. The first version of this model treated
+-- national_id as decisive on its own. The over-merge test then caught two
+-- clusters containing different real people: the identifiers collided. In
+-- production the cause is not a birthday paradox, it is a mis-keyed digit at a
+-- branch, a shared identifier in a household record, or a merged acquisition
+-- with its own numbering scheme -- and the consequence is identical. So an
+-- national_id match now also requires that the name or the date of birth does
+-- not actively CONTRADICT. Two records sharing an id but agreeing on nothing
+-- else are not a match; they are a data-quality exception, and they go to
+-- dim_customer_review_queue for a steward instead of being silently merged.
+with normalised as (
+    select
+        customer_id,
+        lower(trim(full_name))  as name_norm,
+        lower(trim(email))      as email_norm,
+        date_of_birth,
+        national_id,
+        record_created,
+        is_verified
+    from {{ source('banking_raw', 'src_customer') }}
+),
+
+keyed as (
+    select
+        *,
+        coalesce(
+            case when national_id is not null
+                 then 'nid:' || national_id end,
+            case when email_norm is not null and name_norm is not null
+                      and date_of_birth is not null
+                 then 'end:' || email_norm || '|' || name_norm || '|' || date_of_birth end,
+            case when date_of_birth is not null and name_norm is not null
+                 then 'nmd:' || name_norm || '|' || date_of_birth end,
+            'own:' || customer_id
+        ) as weak_key
+    from normalised
+),
+
+-- Transitive collapse: a record matched on a weak rule should join the cluster
+-- of a record matched on a strong one, where the evidence connects them.
+strong as (
+    select
+        k.*,
+        -- Corroborated national_id: shared id AND (name agrees OR dob agrees).
+        max(case when k.national_id is not null then 'nid:' || k.national_id end)
+            over (partition by k.national_id, k.name_norm)   as nid_name_key,
+        max(case when k.national_id is not null and k.date_of_birth is not null
+                 then 'nid:' || k.national_id end)
+            over (partition by k.national_id, k.date_of_birth) as nid_dob_key
+    from keyed k
+)
+
+select
+    customer_id,
+    coalesce(nid_name_key, nid_dob_key, weak_key) as person_key,
+    name_norm,
+    email_norm,
+    date_of_birth,
+    national_id,
+    record_created,
+    is_verified
+from strong

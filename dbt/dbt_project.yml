@@ -1,0 +1,17 @@
+name: banking_mart
+version: "0.2.0"
+config-version: 2
+profile: banking_mart
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  banking_mart:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
