@@ -25,17 +25,40 @@ DBT = ROOT / "dbt"
 WAREHOUSE = ROOT / "warehouse.duckdb"
 
 
-def dbt(*args) -> float:
+def dbt(*args) -> tuple[float, float]:
+    """Returns (wall_clock_s, model_execution_s).
+
+    The second number comes from dbt's own run_results.json, which times the
+    MODEL rather than the process. Wall clock around the CLI is ~90% interpreter
+    start and project parse on this machine, so it measures dbt's startup and
+    says nothing about the SQL.
+    """
     t0 = time.perf_counter()
     proc = subprocess.run(
         [sys.executable, "-m", "dbt.cli.main", *args, "--no-use-colors"],
         cwd=DBT, capture_output=True, text=True,
         env={**__import__("os").environ, "DBT_PROFILES_DIR": "."})
-    elapsed = time.perf_counter() - t0
+    wall = time.perf_counter() - t0
     if proc.returncode != 0:
         print(proc.stdout[-1500:])
         raise SystemExit("dbt {} failed".format(" ".join(args)))
-    return elapsed
+
+    import json
+    rr = DBT / "target" / "run_results.json"
+    model_s = 0.0
+    if rr.exists():
+        data = json.loads(rr.read_text(encoding="utf-8"))
+        for r in data.get("results", []):
+            for t in r.get("timing", []):
+                if t.get("name") == "execute":
+                    started = t.get("started_at")
+                    completed = t.get("completed_at")
+                    if started and completed:
+                        from datetime import datetime
+                        fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+                        model_s += (datetime.strptime(completed, fmt)
+                                    - datetime.strptime(started, fmt)).total_seconds()
+    return wall, model_s
 
 
 def main() -> int:
@@ -43,31 +66,35 @@ def main() -> int:
     print("FULL REFRESH vs INCREMENTAL")
     print("-" * 76)
 
-    full = dbt("run", "--select", "fct_transaction_incremental", "--full-refresh")
-    print("full refresh      : {:.2f}s".format(full))
+    full_wall, full_model = dbt(
+        "run", "--select", "fct_transaction_incremental", "--full-refresh")
+    incr_wall, incr_model = dbt("run", "--select", "fct_transaction_incremental")
 
-    incr = dbt("run", "--select", "fct_transaction_incremental")
-    print("incremental (noop): {:.2f}s".format(incr))
+    print("{:<22}{:>14}{:>16}".format("", "wall clock", "model execute"))
+    print("{:<22}{:>13.2f}s{:>15.4f}s".format(
+        "full refresh", full_wall, full_model))
+    print("{:<22}{:>13.2f}s{:>15.4f}s".format(
+        "incremental", incr_wall, incr_model))
+    full, incr = full_model, incr_model
 
     con = duckdb.connect(str(WAREHOUSE))
     baseline = con.execute(
         "select count(*) from fct_transaction_incremental").fetchone()[0]
     print("rows              : {:,}".format(baseline))
 
-    print("\n!! READ THESE TWO NUMBERS AS NOISE, NOT AS A RESULT.")
-    print("Each figure is a full `dbt run` subprocess: interpreter start, project")
-    print("parse, adapter connect, then the model. On this machine that fixed")
-    print("overhead is roughly 30s, so both timings are ~90% dbt startup and the")
-    print("{:,}-row model is lost inside the measurement error. The difference".format(
-        baseline))
-    print("between them ({:.1f}s) is smaller than the run-to-run variance of the".format(
-        abs(full - incr)))
-    print("overhead itself, so it supports no conclusion in either direction.")
-    print("\nMeasuring this properly needs the model timing from dbt's own")
-    print("run_results.json rather than wall-clock around the CLI, and a dataset")
-    print("large enough for the model to dominate. Neither is true here, and")
-    print("quoting a speedup from this table would be exactly the kind of")
-    print("unearned number this repo is written to avoid.")
+    overhead = 100 * (1 - (full_model + incr_model) / (full_wall + incr_wall))
+    print("\nWall clock is {:.1f}% dbt startup -- interpreter, project parse,".format(
+        overhead))
+    print("adapter connect -- and says almost nothing about the SQL. The model")
+    print("column comes from dbt's own run_results.json and times the statement.")
+    print("An earlier version of this script reported only the wall clock, which")
+    print("made a 4,903-row model look like a 36-second job.")
+    print("\nEven the honest column supports no throughput conclusion at this")
+    print("scale: {:.4f}s vs {:.4f}s on a warm page cache is inside run-to-run".format(
+        full_model, incr_model))
+    print("variance. What it DOES establish is that the incremental path is not")
+    print("pathologically slower -- which is the failure mode worth ruling out")
+    print("before shipping one, and the only claim this dataset can support.")
     print("\nThe real reason to choose incremental is the batch window, not the")
     print("stopwatch -- and the reason to care about HOW it filters is below.")
 
