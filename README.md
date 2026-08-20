@@ -1,19 +1,22 @@
 # DATA-2 — Banking Data Mart: SCD2 + Point-in-Time Correctness
 
-**Status: ~55%.** Now a **real dbt project** (dbt-core 1.12 on DuckDB): 6 models,
-36 passing tests, plus a customer-360 resolution scored against ground truth.
+**Status: ~75%.** A real dbt project (dbt-core 1.12 on DuckDB): **9 models, 41
+passing tests**, customer-360 resolution scored against ground truth, an
+incremental model whose filter column is a correctness decision, and dense daily
+balances built on a date spine.
 
 ```bash
 python load_sources.py                     # generate + land sources in DuckDB
-cd dbt && DBT_PROFILES_DIR=. dbt build     # 6 models, 36 tests
+cd dbt && DBT_PROFILES_DIR=. dbt build     # 9 models, 41 tests
+cd .. && python measure_incremental.py     # incremental vs full refresh
 cd .. && python score_dedup.py             # entity resolution vs ground truth
 python run_mart.py                         # original SQLite PIT harness
 ```
 
 ## The dbt project
 
-`dbt/` is a real dbt-core 1.12 project on DuckDB — `dbt build` runs 6 models and
-36 tests. Layered staging → intermediate → marts, **grain stated in the
+`dbt/` is a real dbt-core 1.12 project on DuckDB — `dbt build` runs 9 models and
+41 tests. Layered staging → intermediate → marts, **grain stated in the
 description of every model**, generic tests in `schema.yml`, and six singular
 tests carrying the banking controls.
 
@@ -117,10 +120,14 @@ Two bugs this found, both worth more than the passing tests:
 2. **Backdated transaction corrections** are generated (`recorded_on` >
    `posted_on`, 8%) and not handled — `fct_daily_balance` groups on `posted_on`,
    so a correction silently restates a closed month.
-3. **Incremental models** and the full-refresh vs incremental timing measurement.
+3. **A trustworthy incremental timing number.** The model exists and is
+   correct; the measurement is not. Both figures in `measure_incremental.py` are
+   ~90% dbt CLI startup, so they support no conclusion — see the note the script
+   prints. Measuring it properly needs `run_results.json` timings and a dataset
+   large enough for the model to dominate.
 4. **dbt docs site** — `dbt docs generate` is not wired, so the lineage graph is
    not published as an artifact.
-5. **CI.** `dbt build` is run by hand; nothing runs it on a commit.
-6. **Reconciliation to source control totals** as a test.
-7. Daily balance snapshots for accounts with *no* activity on a day (the fact is
-   sparse; a true daily snapshot needs a date spine).
+5. **Reconciliation to source control totals** as a test.
+6. **Snapshots** (`dbt snapshot`) for the SCD2 dimension — it is built from a
+   change feed rather than dbt's own snapshot mechanism, which is the idiomatic
+   route when the source has no change feed.
