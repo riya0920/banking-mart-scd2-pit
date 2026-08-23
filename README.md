@@ -1,14 +1,16 @@
 # DATA-2 — Banking Data Mart: SCD2 + Point-in-Time Correctness
 
-**Status: ~85%.** A real dbt project (dbt-core 1.12 on DuckDB): **10 models, 45
-passing tests**, customer-360 resolution scored against ground truth, an
-incremental model whose filter column is a correctness decision, dense daily
-balances on a date spine, and a **bitemporal dimension** that can reproduce a
-report as it was published.
+**Status: ~93%.** A real dbt project (dbt-core 1.12 on DuckDB): **13 models, 36
+tests, 49 nodes all passing**, customer-360 resolution scored against ground
+truth, an incremental model whose filter column is a correctness decision, dense
+daily balances on a date spine, a **bitemporal dimension** that can reproduce a
+report as it was published, and now a **bitemporal FACT** that does the same for
+money.
 
 ```bash
 python load_sources.py                     # generate + land sources in DuckDB
-cd dbt && DBT_PROFILES_DIR=. dbt build     # 10 models, 45 tests
+cd dbt && DBT_PROFILES_DIR=. dbt build     # 13 models, 36 tests
+cd dbt && DBT_PROFILES_DIR=. dbt docs generate   # lineage graph + catalog
 cd .. && python measure_incremental.py     # incremental vs full refresh
 cd .. && python score_dedup.py             # entity resolution vs ground truth
 python run_mart.py                         # original SQLite PIT harness
@@ -16,8 +18,8 @@ python run_mart.py                         # original SQLite PIT harness
 
 ## The dbt project
 
-`dbt/` is a real dbt-core 1.12 project on DuckDB — `dbt build` runs 10 models
-and 45 tests. Layered staging → intermediate → marts, **grain stated in the
+`dbt/` is a real dbt-core 1.12 project on DuckDB — `dbt build` runs 13 models
+and 36 tests (49 nodes). Layered staging → intermediate → marts, **grain stated in the
 description of every model**, generic tests in `schema.yml`, and six singular
 tests carrying the banking controls.
 
@@ -113,25 +115,83 @@ Two bugs this found, both worth more than the passing tests:
    agreeing on nothing else go to `dim_customer_review_queue` for a steward
    instead of being silently merged.
 
+## The bitemporal FACT — the expensive half
+
+`dim_account_bitemporal` could reproduce a published report's *attributes*.
+`fct_daily_balance` could not do the same for *money*: it groups on `posted_on`,
+so a backdated correction silently restates a closed month. January's balance
+changes today, the published January report no longer reproduces, and nothing in
+the model records that it ever said anything else.
+
+`fct_daily_balance_bitemporal` closes it, at the grain
+`(account_id, balance_date, knowledge instant)`.
+
+**The two dates on a transaction, and why conflating them is the bug:**
+
+| column | axis | meaning |
+|---|---|---|
+| `posted_on` | EFFECTIVE | the day the money moved |
+| `recorded_on` | KNOWLEDGE | the day we learned about it |
+
+A transaction posted 28 January and recorded 3 February is *January money* that
+*February* first knew about. Grouping on `posted_on` alone gives the right
+January figure and no way to reproduce the one published on 1 February. Grouping
+on `recorded_on` alone gives a February figure for January money — **worse, since
+that is wrong rather than merely irreproducible.**
+
+**Why this is the expensive half.** A dimension has a handful of versions per
+entity, so the knowledge axis multiplies rows by a small factor. A fact table has
+a row per account per day, and every knowledge instant re-derives *all* of them:
+`O(accounts × days × load_batches)`. That is not an implementation detail — it is
+why production systems make only the periods that are actually restated
+bitemporal, rather than the whole history.
+
+**Three controls, and what each prevents:**
+
+- `assert_bitemporal_fact_no_overlapping_knowledge` — two beliefs in force at the
+  same instant means the model can return two balances for the same day as of the
+  same moment, and every "reproduce the published report" query is ambiguous. The
+  `DISTINCT` in it is deliberate: the equivalent test on the *dimension* lacked
+  one, counted pair multiplicity instead of row overlap, and failed 1,991 times
+  against a model that was correct.
+- `assert_bitemporal_current_belief_matches_the_plain_fact` — the open-ended
+  knowledge row **is** what a non-bitemporal fact table holds. This is the control
+  that makes the model safe to introduce: it adds history without changing any
+  number anybody is reading today.
+- `assert_backdated_transactions_actually_restate_something` — the model is only
+  worth its row count if restatements exist in it. A bitemporal fact over data
+  that never restates is an expensive copy of a cheap table, and it would pass
+  every other test in this directory. This one fails loudly if the fixture stops
+  containing backdated rows, which is how a control quietly becomes vacuous.
+
+Every row carries `is_restatement`, because a knowledge instant that *changed* a
+figure is the row worth alerting on and is otherwise indistinguishable from an
+unchanged carry-forward.
+
 ## What is NOT built
 
-1. **A restate-vs-adjust-forward POLICY.** `dim_account_bitemporal` can now
-   reproduce a report as published, which is the mechanism. What belief a
+1. **A restate-vs-adjust-forward POLICY.** Both the dimension and the fact can
+   now reproduce a report as published, which is the mechanism. What belief a
    correction should change, and who decides whether a closed month is restated
-   or adjusted forward, is a controllership decision this repo does not make.
-2. **Bitemporal FACTS.** Only the account dimension is bitemporal.
-   `fct_daily_balance` still groups on `posted_on`, so a backdated correction
-   silently restates a closed month on the fact side. Extending bitemporality to
-   facts multiplies rows again and is the expensive half.
+   or adjusted forward, is a controllership decision this repo does not make and
+   should not.
+2. **dbt snapshots** (`dbt snapshot`). The dimension is built from a change feed
+   rather than dbt's own snapshot mechanism. That is the right choice *here* —
+   the source has a change feed — and it means the idiomatic route for a source
+   that does not is unexercised.
 3. **A throughput conclusion from the incremental timing.** The measurement is
-   now honest — `measure_incremental.py` reads dbt's `run_results.json` so the
-   model column times the SQL rather than the CLI — but at 4,903 rows both paths
-   execute in under a second and the difference is inside run-to-run variance.
-   It establishes only that incremental is not pathologically slower.
-4. **dbt docs site** — `dbt docs generate` is not wired, so the lineage graph is
-   not published as an artifact.
-5. **Snapshots** (`dbt snapshot`) — the dimension is built from a change feed
-   rather than dbt's own snapshot mechanism, which is the idiomatic route when
-   the source has no change feed.
-6. **Scale.** 566 customers and ~4,900 transactions. Every model here would need
-   re-examining at a scale where a full table scan stops being free.
+   honest — `measure_incremental.py` reads dbt's `run_results.json` so the model
+   column times the SQL rather than the CLI — but at 4,903 rows both paths
+   execute in under a second and the difference is inside run-to-run variance. It
+   establishes only that incremental is not pathologically slower.
+4. **A published docs site.** `dbt docs generate` runs and writes `catalog.json`
+   and `manifest.json`, so the lineage graph exists as an artefact; `dbt docs
+   serve` needs somewhere to serve it and nothing hosts it here.
+5. **Scale.** 566 customers and ~4,900 transactions. Every model here would need
+   re-examining at a scale where a full table scan stops being free — and the
+   bitemporal fact would need it first, since it is the one whose row count
+   multiplies.
+6. **Bitemporal customer 360.** The account dimension and the balance fact are
+   bitemporal; entity resolution is not, so a merge decision cannot be replayed
+   as it stood on a past date. That matters because merges are exactly the
+   decisions that get revisited.
