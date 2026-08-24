@@ -98,8 +98,31 @@ def generate(con: sqlite3.Connection, seed: int = 5) -> None:
             for _ in range(rng.randint(1, 3)):
                 txn_id += 1
                 posted = START + timedelta(days=d)
-                # 8% are backdated corrections: recorded later than posted
-                backdate = rng.randint(1, 5) if rng.random() < 0.08 else 0
+                # 8% are backdated corrections: recorded later than posted.
+                #
+                # The lag is BIMODAL on purpose, and it was not before. Capping
+                # backdating at 5 days while the accounting close lag is also 5
+                # days made a post-close arrival impossible by construction: the
+                # latest an item could arrive was exactly closed_on, never after
+                # it. fct_period_movement then reported zero disagreement
+                # between restating and adjusting forward -- not because the
+                # policies agree, but because nothing ever tested them. A model
+                # whose interesting branch is unreachable is not a passing
+                # model, it is an unexercised one.
+                #
+                # Real late arrivals are bimodal. Most settle within days. A
+                # minority surface much later: a correction found during audit,
+                # an acquisition's file arriving on its own schedule, a
+                # reconciliation break resolved after the quarter. Those are the
+                # ones that land on a closed period, and they are the entire
+                # reason the restatement policy exists.
+                roll = rng.random()
+                if roll < 0.075:
+                    backdate = rng.randint(1, 5)         # routine late settle
+                elif roll < 0.09:
+                    backdate = rng.randint(20, 75)       # found weeks later
+                else:
+                    backdate = 0
                 con.execute(
                     "INSERT INTO src_transaction VALUES (?,?,?,?,?)",
                     (txn_id, acct, posted.isoformat(),
