@@ -54,36 +54,54 @@ with normalised as (
 keyed as (
     select
         *,
-        coalesce(
-            case when national_id is not null
-                 then 'nid:' || national_id end,
-            case when email_norm is not null and name_norm is not null
-                      and date_of_birth is not null
-                 then 'end:' || email_norm || '|' || name_norm || '|' || date_of_birth end,
-            case when date_of_birth is not null and name_norm is not null
-                 then 'nmd:' || name_norm || '|' || date_of_birth end,
-            'own:' || customer_id
-        ) as weak_key
+        {{ weak_key() }} as weak_key
     from normalised
 ),
 
 -- Transitive collapse: a record matched on a weak rule should join the cluster
 -- of a record matched on a strong one, where the evidence connects them.
+-- WHY THE CORROBORATION IS EXPRESSED AS A VETO RATHER THAN AS A KEY.
+--
+-- The first version computed `nid_name_key` / `nid_dob_key` and then did
+-- `coalesce(nid_name_key, nid_dob_key, weak_key)`. That is INERT and it took a
+-- bitemporal rebuild to notice: `weak_key` already evaluates to
+-- 'nid:' || national_id whenever a national_id is present, so all three arms of
+-- the coalesce return the same string and the corroboration never changed a
+-- single key. Measured on the generated population: 0 of 566 records had their
+-- key altered by the branch that exists to alter keys.
+--
+-- The consequence was two models flatly contradicting each other.
+-- `dim_customer_review_queue` describes records sharing an id and agreeing on
+-- nothing else as "NOT merged"; this model merged them, and every test passed
+-- because the generator produced no such records to catch it with. The
+-- generator now produces them deliberately.
+--
+-- Corroboration has to REMOVE the id key, not offer an alternative one. A
+-- shared identifier contradicted on both name and date of birth is a
+-- data-quality exception, so the record falls through to the weaker rules and,
+-- failing those, becomes its own person -- and is surfaced for a steward.
+-- The rules themselves live in macros/person_key.sql, in ONE place. They were
+-- duplicated inline in the bitemporal model with a comment defending the
+-- duplication, and that duplication produced a bug within a single working
+-- session: this fix did not reach the copy, and the two tables disagreed about
+-- who exists on eighteen rows.
+contradicted as (
+    {{ contradicted_ids('keyed') }}
+),
+
 strong as (
     select
         k.*,
-        -- Corroborated national_id: shared id AND (name agrees OR dob agrees).
-        max(case when k.national_id is not null then 'nid:' || k.national_id end)
-            over (partition by k.national_id, k.name_norm)   as nid_name_key,
-        max(case when k.national_id is not null and k.date_of_birth is not null
-                 then 'nid:' || k.national_id end)
-            over (partition by k.national_id, k.date_of_birth) as nid_dob_key
+        c.national_id is not null as id_is_contradicted,
+        {{ fallback_key('k') }} as fallback_key
     from keyed k
+    left join contradicted c using (national_id)
 )
 
 select
     customer_id,
-    coalesce(nid_name_key, nid_dob_key, weak_key) as person_key,
+    case when id_is_contradicted then fallback_key else weak_key end as person_key,
+    id_is_contradicted,
     name_norm,
     email_norm,
     date_of_birth,

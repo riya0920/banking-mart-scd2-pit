@@ -180,6 +180,37 @@ def _generate_customers(con: sqlite3.Connection, rng: random.Random) -> None:
                  (START + timedelta(days=rng.randint(0, DAYS))).isoformat(),
                  int(rng.random() < 0.8)))
 
+    # ---------------------------------------------------- collided identifiers
+    #
+    # Two DIFFERENT people sharing a national_id and agreeing on nothing else.
+    # In production the cause is a mis-keyed digit at a branch, a household
+    # record, or an acquisition arriving with its own numbering scheme, and the
+    # consequence is the worst one this dataset has: one person's accounts
+    # attributed to another.
+    #
+    # These did not exist before, and their absence is why a real defect went
+    # unnoticed. `dim_customer_review_queue` documents these records as "NOT
+    # merged" while `int_customer_resolution` assigned them the same person_key
+    # -- the two models contradicted each other, and no row in the generated
+    # data exercised the path, so every test passed. A rule that is never
+    # triggered is not a rule.
+    for j in range(6):
+        collided = "N9{:06d}".format(j)
+        for half in range(2):
+            cid += 1
+            first, last = rng.choice(FIRST), rng.choice(LAST)
+            con.execute(
+                "INSERT INTO src_customer VALUES (?,?,?,?,?,?,?,?,?)",
+                ("CUST{:03d}".format(cid), "COLLIDE{:03d}{}".format(j, half),
+                 "{} {}".format(first, last),
+                 "{}.{}@example.com".format(first, last),
+                 "19{:02d}-{:02d}-{:02d}".format(60 + j + half * 11,
+                                                 1 + j, 5 + half * 3),
+                 collided,
+                 rng.choice(["branch", "acquisition"]),
+                 (START + timedelta(days=rng.randint(0, DAYS))).isoformat(),
+                 1))
+
 
 # ------------------------------------------------------------------- models
 MODELS = {
