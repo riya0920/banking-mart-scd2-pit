@@ -1,6 +1,6 @@
 # DATA-2 — Banking Data Mart: SCD2 + Point-in-Time Correctness
 
-**Status: ~93%.** A real dbt project (dbt-core 1.12 on DuckDB): **13 models, 36
+**Status: ~95%.** A real dbt project (dbt-core 1.12 on DuckDB): **13 models, 36
 tests, 49 nodes all passing**, customer-360 resolution scored against ground
 truth, an incremental model whose filter column is a correctness decision, dense
 daily balances on a date spine, a **bitemporal dimension** that can reproduce a
@@ -10,6 +10,8 @@ money.
 ```bash
 python load_sources.py                     # generate + land sources in DuckDB
 cd dbt && DBT_PROFILES_DIR=. dbt build     # 13 models, 36 tests
+cd dbt && DBT_PROFILES_DIR=. dbt snapshot  # capture the feed-less source
+python prove_snapshot.py                   # prove it captures AND what it loses
 cd dbt && DBT_PROFILES_DIR=. dbt docs generate   # lineage graph + catalog
 cd .. && python measure_incremental.py     # incremental vs full refresh
 cd .. && python score_dedup.py             # entity resolution vs ground truth
@@ -168,6 +170,47 @@ Every row carries `is_restatement`, because a knowledge instant that *changed* a
 figure is the row worth alerting on and is otherwise indistinguishable from an
 unchanged carry-forward.
 
+## dbt snapshots, and the limit demonstrated rather than described
+
+`dim_account_scd2` is built from a **change feed**, so history reconstructs
+exactly and a snapshot would be strictly worse — it would only know what changed
+between the times dbt happened to look. That is why this project had no
+snapshots, and it was the right call for that table.
+
+The **customer** source has no feed. It is a current-state table overwritten in
+place, which is the ordinary situation and the one snapshots exist for. Without
+one, a customer's previous name is simply gone — and `dim_customer_360`'s rule
+*"most recent VERIFIED record wins for a name"* has no history to apply itself
+to.
+
+`prove_snapshot.py` mutates the source the way a real system does and shows both
+halves:
+
+```
+1. OVERWRITE THE SOURCE
+   tara costa      valid_from 18:44:48  valid_to 18:46:11
+   CHANGED ONCE    valid_from 18:46:11  valid_to current
+
+2. THE LIMIT: A -> B -> C with one run in the middle
+   versions now: ['tara costa', 'CHANGED ONCE', 'FINAL C']
+   `INTERMEDIATE B` never existed as far as this table is concerned.
+```
+
+**A snapshot polls**, so anything changing between two runs is lost. That is
+inherent to reading a current-state table and it is exactly why the account
+dimension uses its change feed instead — the two techniques are not
+interchangeable, and the choice between them is about what the source gives you.
+
+Two configuration decisions worth the lines they take:
+
+- **`strategy=check`, not `timestamp`.** A timestamp strategy needs a
+  trustworthy `updated_at`, and a source system that forgets to bump it makes
+  the snapshot silently miss the change. Comparing the columns themselves cannot
+  be fooled by a stale timestamp.
+- **`invalidate_hard_deletes=True`.** A customer disappearing from the source is
+  information. Without it the deleted row stays open forever and the dimension
+  asserts the customer is still current.
+
 ## What is NOT built
 
 1. **A restate-vs-adjust-forward POLICY.** Both the dimension and the fact can
@@ -175,10 +218,9 @@ unchanged carry-forward.
    correction should change, and who decides whether a closed month is restated
    or adjusted forward, is a controllership decision this repo does not make and
    should not.
-2. **dbt snapshots** (`dbt snapshot`). The dimension is built from a change feed
-   rather than dbt's own snapshot mechanism. That is the right choice *here* —
-   the source has a change feed — and it means the idiomatic route for a source
-   that does not is unexercised.
+2. **The snapshot is not in `dbt build`.** `dbt snapshot` is a separate command
+   and nothing sequences it before the models that would consume it, so the
+   customer history exists and no downstream model reads it yet.
 3. **A throughput conclusion from the incremental timing.** The measurement is
    honest — `measure_incremental.py` reads dbt's `run_results.json` so the model
    column times the SQL rather than the CLI — but at 4,903 rows both paths
