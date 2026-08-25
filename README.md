@@ -213,7 +213,14 @@ Two configuration decisions worth the lines they take:
 
 ## What is NOT built
 
-1. **A restate-vs-adjust-forward POLICY.** Both the dimension and the fact can
+1. ~~**A restate-vs-adjust-forward POLICY.**~~ **DONE** — `dim_accounting_period`
+   and `fct_period_movement` compute BOTH policies side by side rather than
+   picking one, with a conservation invariant asserted at account level. 73 of
+   180 account-periods disagree; January differs by $8,314.85. The model was
+   *vacuous* when first built (backdating capped at exactly the close lag) and
+   `assert_the_restatement_policies_actually_diverge` now prevents that
+   recurring. See `docs/RESTATEMENT_POLICY.md`. Superseded note: Both the
+   dimension and the fact can
    now reproduce a report as published, which is the mechanism. What belief a
    correction should change, and who decides whether a closed month is restated
    or adjusted forward, is a controllership decision this repo does not make and
@@ -233,7 +240,13 @@ Two configuration decisions worth the lines they take:
    re-examining at a scale where a full table scan stops being free — and the
    bitemporal fact would need it first, since it is the one whose row count
    multiplies.
-6. **Bitemporal customer 360.** The account dimension and the balance fact are
+6. ~~**Bitemporal customer 360.**~~ **DONE** — `dim_customer_360_bitemporal`
+   versions the golden record across knowledge time, which is a harder problem
+   than the other two: `person_key` is DERIVED, so a new record can change *which
+   people exist*. It emits explicit `dissolved` rows with the orphaned surviving
+   key — the orphaned-foreign-key case a point-in-time table cannot detect,
+   because the row is simply absent and absence is not an event. Superseded
+   note: The account dimension and the balance fact are
    bitemporal; entity resolution is not, so a merge decision cannot be replayed
    as it stood on a past date. That matters because merges are exactly the
    decisions that get revisited.
