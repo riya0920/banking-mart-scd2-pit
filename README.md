@@ -225,15 +225,30 @@ Two configuration decisions worth the lines they take:
    correction should change, and who decides whether a closed month is restated
    or adjusted forward, is a controllership decision this repo does not make and
    should not.
-2. **The snapshot is not in `dbt build`.** `dbt snapshot` is a separate command
-   and nothing sequences it before the models that would consume it, so the
-   customer history exists and no downstream model reads it yet.
+2. ~~**The snapshot is not in `dbt build`.**~~ **DONE, and half of it was already
+   wrong.** `dbt build` DOES sequence snapshots before models — the build output
+   has always said "1 snapshot". What was genuinely missing is the second half:
+   nothing READ it. An unread snapshot is the most expensive kind of dead code,
+   costing a write on every run and answering nothing.
+
+   `dim_customer_history` consumes it, turning captured history into SCD2 that
+   can answer *what did we believe about this customer on 3 March*. It also
+   handles the convention that produces wrong answers quietly: dbt writes NULL
+   to `dbt_valid_to` for the current row, and a `BETWEEN` against NULL is false
+   — so the obvious as-of query silently excludes **every current record** and
+   the report looks like a real result. Coalesced once, and asserted.
 3. **A throughput conclusion from the incremental timing.** The measurement is
    honest — `measure_incremental.py` reads dbt's `run_results.json` so the model
    column times the SQL rather than the CLI — but at 4,903 rows both paths
    execute in under a second and the difference is inside run-to-run variance. It
    establishes only that incremental is not pathologically slower.
-4. **A published docs site.** `dbt docs generate` runs and writes `catalog.json`
+4. ~~**A published docs site.**~~ **DONE** — `dbt docs generate` produces a
+   self-contained 1.8 MB `target/index.html` (no external requests) covering all
+   18 catalogued nodes. It needed more than running the command: only **6 of 17
+   models had a description**, and a docs site whose models are blank is a shell
+   with a lineage graph attached. All 17 are documented now, each saying what the
+   model is FOR rather than restating its columns. Superseded note: `dbt docs
+   generate` runs and writes `catalog.json`
    and `manifest.json`, so the lineage graph exists as an artefact; `dbt docs
    serve` needs somewhere to serve it and nothing hosts it here.
 5. **Scale.** 566 customers and ~4,900 transactions. Every model here would need

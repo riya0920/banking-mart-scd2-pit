@@ -75,3 +75,87 @@ models:
         tests: [not_null, unique]
       - name: surviving_customer_id
         tests: [not_null, unique]
+
+  - name: int_customer_resolution
+    description: >
+      One row per source customer RECORD with the person it resolved to. Exists
+      as its own table because a golden-record table alone cannot be tested:
+      there is exactly one survivor per cluster, so "distinct people per
+      cluster" is always 1 and an over-merge test passes vacuously. Cluster
+      MEMBERSHIP has to be first-class for the control to have teeth.
+
+  - name: dim_customer_review_queue
+    description: >
+      Identifiers shared by records agreeing on neither name nor date of birth.
+      NOT merged -- a mis-keyed digit, a household record or an acquisition with
+      its own numbering, where the correct handling is a steward rather than a
+      silent merge that moves one person's accounts to another.
+
+  - name: dim_customer_360_bitemporal
+    description: >
+      The golden record across KNOWLEDGE time. Harder than the other bitemporal
+      models because person_key is DERIVED: a new record can change which people
+      EXIST, so the grain itself moves. Emits explicit `dissolved` rows carrying
+      the orphaned surviving key -- the orphaned-foreign-key case a point-in-
+      time table cannot detect, because the row is simply absent and absence is
+      not an event.
+
+  - name: dim_customer_history
+    description: >
+      SCD2 over the SNAPSHOT rather than the live source, so "what did we
+      believe about this customer on 3 March" is answerable. dbt writes NULL to
+      dbt_valid_to for the current row and a BETWEEN against NULL is false, so a
+      naive as-of query silently excludes every current record; coalesced to
+      9999-12-31 once here. `changed_field` names WHICH field moved, national_id
+      first, because burying an identity change behind a name change is how it
+      gets missed.
+
+  - name: dim_account_bitemporal
+    description: >
+      What we believed on knowledge date K about the account's attributes on
+      effective date E. Every knowledge instant re-derives the whole effective
+      timeline, because a late arrival does not append to it -- it rewrites part
+      of it.
+
+  - name: fct_daily_balance_bitemporal
+    description: >
+      The same two axes over MONEY, which fct_daily_balance cannot do: it groups
+      on posted_on, so a backdated correction silently restates a closed month
+      and nothing records that the figure was ever different. posted_on is
+      EFFECTIVE time; recorded_on is KNOWLEDGE time, and conflating them is the
+      bug.
+
+  - name: fct_daily_balance_dense
+    description: >
+      A row per account per day including days with no movement, so a gap in
+      activity is not mistaken for a gap in data. The carried-forward balance
+      must equal the last movement, which is asserted.
+
+  - name: fct_transaction_incremental
+    description: >
+      The incremental build of fct_transaction, kept beside the full one so the
+      two can be diffed. An incremental model that silently diverges from its
+      full rebuild is the failure this pairing exists to catch.
+
+  - name: dim_date_spine
+    description: >
+      A contiguous calendar. Exists so date gaps come from a join against a
+      known complete spine rather than from whatever dates happen to be in the
+      data.
+
+  - name: dim_accounting_period
+    description: >
+      One row per accounting period with its close date. The mart had no notion
+      of a closed period, so every backdated transaction silently restated
+      history. period_end is the last day whose activity belongs to the period;
+      closed_on is the day it stopped accepting entries -- different dates, and
+      only closed_on separates a routine late arrival from a restatement.
+
+  - name: fct_period_movement
+    description: >
+      Both restatement policies side by side rather than one, because picking
+      one globally is the mistake: management reporting restates, statutory
+      reporting usually cannot, and anything with an external commitment
+      attached adjusts forward. They must differ ONLY in allocation -- summed
+      across periods an account's total is identical under both, asserted at
+      account level because two accounts with offsetting errors sum to zero.
